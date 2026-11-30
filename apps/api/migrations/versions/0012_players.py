@@ -5,8 +5,8 @@ The first Identify run of a match creates its players 1-4: 1 and 2 are team A
 Player tracks name a player by `number`, not by id, so the ML package never
 sees a database id. Side and slot are per frame and stay in the tracks.
 
-Revision ID: 0011_players
-Revises: 0010_model_run_chunks
+Revision ID: 0012_players
+Revises: 0011_playback_copy
 """
 
 from collections.abc import Sequence
@@ -14,8 +14,8 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0011_players"
-down_revision: str | None = "0010_model_run_chunks"
+revision: str = "0012_players"
+down_revision: str | None = "0011_playback_copy"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

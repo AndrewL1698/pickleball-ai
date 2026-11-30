@@ -1,6 +1,6 @@
-"""Migration 0011: the four players of a match.
+"""Migration 0011: where a video's playback copy is stored.
 
-SQLite with foreign keys on, as in `test_migration_0008.py`; `test_migrations.py`
+SQLite with foreign keys on, as in `test_migration_0010.py`; `test_migrations.py`
 checks PostgreSQL against the models.
 """
 
@@ -12,11 +12,10 @@ from alembic.config import Config
 from sqlalchemy import Connection, create_engine, event, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
-from test_migration_0008 import MATCH, OTHER_MATCH, insert_match
 from tests_support_api import ALEMBIC_INI
 
 BEFORE = "0010_model_run_chunks"
-THIS = "0011_players"
+THIS = "0011_playback_copy"
 
 
 @pytest.fixture
@@ -43,93 +42,71 @@ def migrate(connection: Connection, direction: str, revision: str) -> None:
     connection.commit()
 
 
-def insert_player(
-    connection: Connection,
-    number: int,
-    *,
-    team: str | None = None,
-    match: str = MATCH,
-    name: str | None = None,
-) -> None:
+def insert_video(connection: Connection, number: int) -> None:
+    """A match and its video, with ids and storage key made from `number`."""
+    match, video = f"{number:032x}", f"{number + 100:032x}"
     connection.execute(
         text(
-            "INSERT INTO players (id, match_id, team, number, name)"
-            " VALUES (:id, :match, :team, :number, :name)"
+            "INSERT INTO matches (id, name, status, created_at)"
+            " VALUES (:id, 'match', 'calibration_required', CURRENT_TIMESTAMP)"
         ),
-        {
-            "id": f"{match[-1]}{number:031x}",
-            "match": match,
-            "team": team or ("A" if number <= 2 else "B"),
-            "number": number,
-            "name": name,
-        },
+        {"id": match},
+    )
+    connection.execute(
+        text(
+            "INSERT INTO videos (id, match_id, original_filename, storage_key, content_type,"
+            " byte_size) VALUES (:id, :match, 'm.mp4', :key, 'video/mp4', 10)"
+        ),
+        {"id": video, "match": match, "key": f"{number:032x}.mp4"},
     )
 
 
-def count(connection: Connection) -> int:
-    return int(connection.execute(text("SELECT count(*) FROM players")).scalar_one())
+def set_copy(connection: Connection, number: int, key: str) -> None:
+    connection.execute(
+        text("UPDATE videos SET playback_storage_key = :key WHERE id = :id"),
+        {"key": key, "id": f"{number + 100:032x}"},
+    )
 
 
-def test_existing_matches_have_no_players_after_the_upgrade(connection: Connection) -> None:
+def copies(connection: Connection) -> list[str | None]:
+    return list(
+        connection.execute(text("SELECT playback_storage_key FROM videos ORDER BY id")).scalars()
+    )
+
+
+def test_existing_videos_have_no_copy_after_the_upgrade(connection: Connection) -> None:
+    """Nothing is backfilled: a migration must not start work."""
     migrate(connection, "upgrade", BEFORE)
-    insert_match(connection)
+    insert_video(connection, 1)
     connection.commit()
     migrate(connection, "upgrade", THIS)
-    assert count(connection) == 0
-    assert connection.execute(text("SELECT count(*) FROM matches")).scalar_one() == 1
+    assert copies(connection) == [None]
 
 
-def test_a_match_holds_four_numbered_players_in_two_teams(connection: Connection) -> None:
+def test_a_video_records_its_copy(connection: Connection) -> None:
     migrate(connection, "upgrade", THIS)
-    insert_match(connection)
-    for number in (1, 2, 3, 4):
-        insert_player(connection, number)
-    insert_match(connection, OTHER_MATCH)
-    insert_player(connection, 1, match=OTHER_MATCH, name="Sam")
-    rows = connection.execute(
-        text("SELECT number, team FROM players WHERE match_id = :m ORDER BY number"),
-        {"m": MATCH},
-    ).all()
-    assert [tuple(row) for row in rows] == [(1, "A"), (2, "A"), (3, "B"), (4, "B")]
+    insert_video(connection, 1)
+    insert_video(connection, 2)
+    set_copy(connection, 1, "a" * 32 + ".mp4")
+    assert copies(connection) == ["a" * 32 + ".mp4", None]
 
 
-@pytest.mark.parametrize(
-    "values",
-    [
-        {"number": 1, "team": "A"},  # one player 1 per match
-        {"number": 0},
-        {"number": 5},
-        {"number": 2, "team": "B"},  # 1-2 are team A
-        {"number": 3, "team": "A"},  # 3-4 are team B
-        {"number": 3, "team": "C"},
-        {"number": 2, "match": "0000000000000000000000000000000f"},
-    ],
-)
-def test_an_impossible_player_is_refused_by_the_database(
-    connection: Connection, values: dict[str, object]
-) -> None:
+def test_two_videos_cannot_share_one_copy(connection: Connection) -> None:
     migrate(connection, "upgrade", THIS)
-    insert_match(connection)
-    insert_player(connection, 1)
-    connection.commit()
+    insert_video(connection, 1)
+    insert_video(connection, 2)
+    set_copy(connection, 1, "a" * 32 + ".mp4")
     with pytest.raises(IntegrityError):
-        insert_player(connection, **values)  # type: ignore[arg-type]
+        set_copy(connection, 2, "a" * 32 + ".mp4")
 
 
-def test_deleting_the_match_deletes_its_players(connection: Connection) -> None:
+def test_a_downgrade_drops_the_column_and_keeps_the_video(connection: Connection) -> None:
     migrate(connection, "upgrade", THIS)
-    insert_match(connection)
-    insert_player(connection, 1)
-    connection.execute(text("DELETE FROM matches"))
-    assert count(connection) == 0
-
-
-def test_a_downgrade_drops_the_players(connection: Connection) -> None:
-    migrate(connection, "upgrade", THIS)
-    insert_match(connection)
-    insert_player(connection, 1)
+    insert_video(connection, 1)
+    set_copy(connection, 1, "a" * 32 + ".mp4")
     connection.commit()
 
     migrate(connection, "downgrade", BEFORE)
-    assert "players" not in inspect(connection).get_table_names()
-    assert connection.execute(text("SELECT count(*) FROM matches")).scalar_one() == 1
+    columns = {column["name"] for column in inspect(connection).get_columns("videos")}
+    assert "playback_storage_key" not in columns
+    assert connection.execute(text("SELECT count(*) FROM videos")).scalar_one() == 1
